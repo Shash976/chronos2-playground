@@ -1,0 +1,26 @@
+{
+  "data": "/home/x-sgoel6/ba/tsfm-quantization/tsfm-evaluation/data/gift_eval/eval_data",
+  "models": {
+    "original": {
+      "about": "Chronos-2 as released (32-bit)",
+      "path": "/home/shashg/.cache/huggingface/hub/models--amazon--chronos-2/snapshots/915ec4364a8c2ad819c5cbfaf17fb092943969b0",
+      "hub_name": "amazon/chronos-2"
+    },
+    "int8": {
+      "about": "8-bit, rounded from original when it loads",
+      "round_bits": 8
+    },
+    "int4": {
+      "about": "4-bit, rounded from original when it loads",
+      "round_bits": 4
+    },
+    "gptq": {
+      "about": "4-bit GPTQ, calibrated on GiftEvalPretrain",
+      "path": "/home/x-sgoel6/ba/tsfm-quantization/playground/weights/gptq"
+    },
+    "gptq-edit": {
+      "about": "gptq with a small weight edit",
+      "path": "/home/x-sgoel6/ba/tsfm-quantization/playground/weights/gptq-edit"
+    }
+  }
+}

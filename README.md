@@ -62,6 +62,14 @@ quantile loss): lower is better.
 ## Options
 
 - The default is the CPU. Add `--gpu` to use a GPU. If memory runs out, add `--batch 32`.
-- To add your own 4-bit weights, make a folder `weights/<name>/` with a `manifest.json` (its
-  `files` entry lists the layer names) and one `<layer>__b4.npy` array for each of those layers.
-  `<name>` then works with `-m`.
+## Model and data locations
+
+All locations are in one file, `models.json`. The paths in it are those of the author's
+computer. Change them to yours, or leave them: the original model then downloads from Hugging
+Face and the datasets are read from `data/`. The `gptq` weights are not in this repository.
+
+- `data`: the folder with the GIFT-Eval datasets.
+- `original`: a local folder with Chronos-2, and the Hugging Face name to use without it.
+- `int8`, `int4`: no files. `round_bits` gives the width.
+- Your own 4-bit weights: add an entry with a `path` to a folder that has a `manifest.json`
+  (its `files` entry lists the layer names) and one `<layer>__b4.npy` for each of those layers.

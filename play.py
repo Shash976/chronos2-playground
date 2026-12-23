@@ -24,18 +24,23 @@ import numpy as np
 os.environ.setdefault("TQDM_DISABLE", "1")  # hide library progress bars
 
 HERE = Path(__file__).resolve().parent
-WEIGHTS = HERE / "weights"
-DATA = HERE / "data"
 RESULTS = HERE / "results"
 
-MODELS = {
-    "original": "amazon/chronos-2 as released (32-bit)",
-    "int8": "8-bit, rounded from the original when it loads",
-    "int4": "4-bit, rounded from the original when it loads",
-}
-# every folder weights/<name>/ with a manifest.json is one more model
-MODELS.update({f.parent.name: "4-bit weights from weights/"
-               for f in sorted(WEIGHTS.glob("*/manifest.json"))})
+# All model and data locations are in models.json. A path that does not exist on this computer
+# is replaced: the original model by its Hugging Face name, the data by the data/ folder here.
+CONFIG_FILE = HERE / "models.json"
+CONFIG = json.loads(CONFIG_FILE.read_text())
+MODELS = CONFIG["models"]
+
+
+def resolve(path):
+    """A path from models.json; relative ones start at this folder."""
+    return HERE / Path(path).expanduser()
+
+
+DATA = resolve(CONFIG["data"])
+if not DATA.is_dir():
+    DATA = HERE / "data"
 QUANTILES = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
 
 # ---- GIFT-Eval rules ----------------------------------------------------------------------
@@ -162,8 +167,11 @@ class Model:
             raise SystemExit("--gpu given, but PyTorch finds no GPU")
         self.torch, self.batch = torch, batch
         self.device = "cuda" if gpu else "cpu"
+        original = MODELS["original"]
+        local = resolve(original["path"])
+        source = str(local) if local.is_dir() else original["hub_name"]
         self.pipe = BaseChronosPipeline.from_pretrained(
-            "amazon/chronos-2", device_map=self.device, dtype=torch.float32)
+            source, device_map=self.device, dtype=torch.float32)
         self.layers = {n: m for n, m in self.pipe.model.named_modules()
                        if isinstance(m, torch.nn.Linear)}
         self.original = {n: m.weight.detach().cpu().clone() for n, m in self.layers.items()}
@@ -171,10 +179,14 @@ class Model:
     def _weights(self, name):
         if name == "original":
             return self.original
-        if name in ("int8", "int4"):
-            return {k: round_weights(w, int(name[3:])) for k, w in self.original.items()}
-        files = json.loads((WEIGHTS / name / "manifest.json").read_text())["files"]
-        return {k: self.torch.from_numpy(np.load(WEIGHTS / name / f"{k}__b4.npy")) for k in files}
+        spec = MODELS[name]
+        if "round_bits" in spec:
+            return {k: round_weights(w, spec["round_bits"]) for k, w in self.original.items()}
+        folder = resolve(spec["path"])
+        if not (folder / "manifest.json").exists():
+            raise SystemExit(f"{name}: no weights in {folder}. Check {CONFIG_FILE.name}")
+        files = json.loads((folder / "manifest.json").read_text())["files"]
+        return {k: self.torch.from_numpy(np.load(folder / f"{k}__b4.npy")) for k in files}
 
     def use(self, name):
         weights = self._weights(name)
@@ -388,9 +400,12 @@ def evaluate(args):
 
 
 def show_list(_):
-    print("models:")
-    for name, what in MODELS.items():
-        print(f"  {name:<11}{what}")
+    print(f"models (from {CONFIG_FILE}):")
+    for name, spec in MODELS.items():
+        print(f"  {name:<11}{spec.get('about', '')}")
+        if "path" in spec:
+            missing = "" if resolve(spec["path"]).is_dir() else "   (not on this computer)"
+            print(f"  {'':<11}{spec['path']}{missing}")
     if not dataset_names():
         print("\nno datasets in data/ yet: see README.md")
         return
