@@ -1,0 +1,67 @@
+# Chronos-2 playground
+
+Run [Chronos-2](https://huggingface.co/amazon/chronos-2) and compressed versions of it: forecast
+one time series, or score the model on GIFT-Eval datasets.
+
+| model | what it is |
+|---|---|
+| `original` | Chronos-2 as released (32-bit) |
+| `int8` | weights rounded to 8 bits when the model loads |
+| `int4` | weights rounded to 4 bits when the model loads |
+
+Only the weights of the linear layers are rounded. The computation stays in 32-bit, so this
+shows the effect of the rounding on accuracy. It does not make the model faster or use less
+memory.
+
+## Start
+
+You need Python 3.10.
+
+```bash
+git clone https://github.com/Shash976/chronos2-playground
+cd chronos2-playground
+python3.10 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+python play.py list
+```
+
+The model downloads from Hugging Face the first time you use it (about 480 MB).
+
+## Forecast your own series
+
+```bash
+python play.py forecast -m original int8 --csv my.csv --column sales -H 24          # the future
+python play.py forecast -m original int8 --csv my.csv --column sales -H 24 --test   # hold out and score
+```
+
+The CSV file needs a header row, with one time step in each row. The results go to
+`results/forecast.png` and `results/forecast.csv`.
+
+## Use the GIFT-Eval datasets
+
+Get the data ([Salesforce/GiftEval](https://huggingface.co/datasets/Salesforce/GiftEval)):
+
+```bash
+hf download Salesforce/GiftEval --repo-type=dataset --local-dir data
+```
+
+To get only some datasets, add for example `--include "m4_weekly/*" "covid_deaths/*"`.
+
+```bash
+python play.py forecast -m original int4 -d m4_weekly --series 3     # one series
+python play.py eval -m original int8 -d m4_weekly covid_deaths       # whole datasets
+python play.py eval -m original int8 -d ett1/H --term short medium long
+python play.py eval -m original int8 int4 -d all                     # 97 configurations, takes hours
+```
+
+Scores go to `results/scores.csv`. A run that stops can be started again: it skips the scores
+that are already in that file. Use `--redo` to compute them again. MASE and WQL (weighted
+quantile loss): lower is better.
+
+## Options
+
+- The default is the CPU. Add `--gpu` to use a GPU. If memory runs out, add `--batch 32`.
+- To add your own 4-bit weights, make a folder `weights/<name>/` with a `manifest.json` (its
+  `files` entry lists the layer names) and one `<layer>__b4.npy` array for each of those layers.
+  `<name>` then works with `-m`.

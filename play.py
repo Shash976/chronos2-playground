@@ -1,0 +1,440 @@
+"""Run Chronos-2 and compressed versions of it: forecast a series, or evaluate on GIFT-Eval.
+
+This file stands alone. It needs only the GIFT-Eval data in data/ and the
+packages in requirements.txt. The dataset splits and scores follow GIFT-Eval.
+
+    python play.py list
+    python play.py forecast -m original int8 -d m4_weekly --series 3
+    python play.py forecast -m int4 --csv my.csv --column sales -H 24
+    python play.py eval -m original int8 int4 -d m4_weekly covid_deaths
+    python play.py eval -m int8 -d all
+"""
+import argparse
+import csv
+import json
+import math
+import os
+import sys
+import time
+from functools import cached_property
+from pathlib import Path
+
+import numpy as np
+
+os.environ.setdefault("TQDM_DISABLE", "1")  # hide library progress bars
+
+HERE = Path(__file__).resolve().parent
+WEIGHTS = HERE / "weights"
+DATA = HERE / "data"
+RESULTS = HERE / "results"
+
+MODELS = {
+    "original": "amazon/chronos-2 as released (32-bit)",
+    "int8": "8-bit, rounded from the original when it loads",
+    "int4": "4-bit, rounded from the original when it loads",
+}
+# every folder weights/<name>/ with a manifest.json is one more model
+MODELS.update({f.parent.name: "4-bit weights from weights/"
+               for f in sorted(WEIGHTS.glob("*/manifest.json"))})
+QUANTILES = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+
+# ---- GIFT-Eval rules ----------------------------------------------------------------------
+HORIZON = {"M": 12, "W": 8, "D": 30, "H": 48, "T": 48, "S": 60}
+HORIZON_M4 = {"A": 6, "Q": 8, "M": 18, "W": 13, "D": 14, "H": 48}
+NEW_ALIAS = {"YE": "A", "QE": "Q", "ME": "M", "h": "H", "min": "T", "s": "S"}
+TERMS = {"short": 1, "medium": 10, "long": 15}
+# datasets that are also scored at medium and long horizons
+LONG_DATASETS = """electricity/15T electricity/H solar/10T solar/H kdd_cup_2018_with_missing/H
+LOOP_SEATTLE/5T LOOP_SEATTLE/H SZ_TAXI/15T M_DENSE/H ett1/15T ett1/H ett2/15T ett2/H
+jena_weather/10T jena_weather/H bitbrains_fast_storage/5T bitbrains_rnd/5T bizitobs_application
+bizitobs_service bizitobs_l2c/5T bizitobs_l2c/H""".split()
+# on disk, but not among the benchmark's 97 configurations ("all" skips them)
+NOT_IN_ALL = {"exchange_rate/D", "jena_weather"}
+
+
+def dataset_names():
+    return sorted(str(f.parent.relative_to(DATA.resolve()))
+                  for f in DATA.resolve().rglob("state.json"))
+
+
+class Dataset:
+    """One GIFT-Eval dataset, split the way the benchmark splits it."""
+
+    def __init__(self, name, term="short"):
+        from datasets import load_from_disk
+        from gluonts.dataset.common import ProcessDataEntry
+        from gluonts.itertools import Map
+
+        if not (DATA / name / "state.json").exists():
+            raise SystemExit(f"no dataset {name!r}. See: python play.py list (to get the data, "
+                             "see README.md)")
+        self.name, self.term = name, term
+        self.raw = load_from_disk(str(DATA / name)).with_format("numpy")
+        first = self.raw[0]["target"]
+        self.dims = first.shape[0] if first.ndim > 1 else 1
+        self.freq = self.raw[0]["freq"]
+        process = ProcessDataEntry(self.freq, one_dim_target=self.dims == 1)
+
+        def prepare(entry):
+            entry["start"] = entry["start"].item()
+            return process(entry)
+
+        self.entries = Map(prepare, self.raw)
+
+    def series(self):
+        """Every series, one variable at a time."""
+        for entry in self.entries:
+            if self.dims == 1:
+                yield entry
+                continue
+            for i, values in enumerate(list(entry["target"])):
+                yield {**entry, "target": values, "item_id": f"{entry['item_id']}_dim{i}"}
+
+    @cached_property
+    def horizon(self):
+        from gluonts.time_feature import norm_freq_str
+        from pandas.tseries.frequencies import to_offset
+
+        freq = norm_freq_str(to_offset(self.freq).name)
+        freq = NEW_ALIAS.get(freq, freq)
+        table = HORIZON_M4 if "m4" in self.name else HORIZON
+        return TERMS[self.term] * table[freq]
+
+    @cached_property
+    def windows(self):
+        if "m4" in self.name:
+            return 1
+        # as in GIFT-Eval: from the shortest series (first variable if there are several)
+        shortest = min(len(r["target"][0] if self.dims > 1 else r["target"]) for r in self.raw)
+        return min(max(1, math.ceil(0.1 * shortest / self.horizon)), 20)
+
+    def test_data(self):
+        from gluonts.dataset.split import split
+
+        class Series:
+            def __iter__(_):
+                return self.series()
+
+        _, template = split(Series(), offset=-self.horizon * self.windows)
+        return template.generate_instances(prediction_length=self.horizon,
+                                           windows=self.windows, distance=self.horizon)
+
+
+# ---- the models ---------------------------------------------------------------------------
+def round_weights(weight, bits):
+    """Weight-only rounding to `bits` bits, symmetric, with 16-bit scales.
+
+    8-bit: one scale per row, set by the largest value in the row.
+    4-bit: one scale per group of 128 values in a row (per row if the row does not divide
+    into groups), chosen from 26 clipping levels to give the least squared error.
+    """
+    import torch
+
+    qmax = 2 ** (bits - 1) - 1
+    rows, cols = weight.shape
+    group = 128 if bits <= 5 and cols % 128 == 0 else cols
+    w = weight.reshape(rows, cols // group, group)
+    largest = w.abs().amax(-1, keepdim=True).clamp_min(1e-12)
+    scale = largest / qmax
+    if bits <= 5:
+        best = None
+        for step in range(26):
+            candidate = largest * round(0.5 + 0.02 * step, 4) / qmax
+            rounded = torch.clamp(torch.round(w / candidate), -qmax, qmax) * candidate
+            error = (rounded - w).pow(2).sum(-1, keepdim=True)
+            if best is None:
+                best, scale = error, candidate
+            else:
+                scale = torch.where(error < best, candidate, scale)
+                best = torch.minimum(error, best)
+    codes = torch.clamp(torch.round(w / scale), -qmax, qmax)
+    return (codes * scale.half().float()).reshape(rows, cols)
+
+
+class Model:
+    """One Chronos-2 pipeline whose weights are swapped between variants."""
+
+    def __init__(self, gpu, batch):
+        import torch
+        from chronos import BaseChronosPipeline
+
+        if gpu and not torch.cuda.is_available():
+            raise SystemExit("--gpu given, but PyTorch finds no GPU")
+        self.torch, self.batch = torch, batch
+        self.device = "cuda" if gpu else "cpu"
+        self.pipe = BaseChronosPipeline.from_pretrained(
+            "amazon/chronos-2", device_map=self.device, dtype=torch.float32)
+        self.layers = {n: m for n, m in self.pipe.model.named_modules()
+                       if isinstance(m, torch.nn.Linear)}
+        self.original = {n: m.weight.detach().cpu().clone() for n, m in self.layers.items()}
+
+    def _weights(self, name):
+        if name == "original":
+            return self.original
+        if name in ("int8", "int4"):
+            return {k: round_weights(w, int(name[3:])) for k, w in self.original.items()}
+        files = json.loads((WEIGHTS / name / "manifest.json").read_text())["files"]
+        return {k: self.torch.from_numpy(np.load(WEIGHTS / name / f"{k}__b4.npy")) for k in files}
+
+    def use(self, name):
+        weights = self._weights(name)
+        unknown = set(weights) - set(self.layers)
+        if unknown:
+            raise SystemExit(f"{name}: layers not in the model: {sorted(unknown)[:3]}")
+        with self.torch.no_grad():
+            for layer, module in self.layers.items():
+                module.weight.copy_(weights.get(layer, self.original[layer]))
+
+    def predict(self, contexts, horizon, progress=""):
+        """contexts: list of 1-D arrays. Returns (series, horizon, quantile)."""
+        out = []
+        for i in range(0, len(contexts), self.batch):
+            chunk = [self.torch.from_numpy(np.array(c, dtype=np.float32))
+                     for c in contexts[i:i + self.batch]]
+            quantiles, _ = self.pipe.predict_quantiles(
+                chunk, prediction_length=horizon, quantile_levels=QUANTILES,
+                batch_size=self.batch)
+            out.extend(q[0].float().cpu().numpy() for q in quantiles)
+            if progress and len(contexts) > self.batch and sys.stderr.isatty():
+                print(f"\r{progress} {len(out)}/{len(contexts)}", end="", file=sys.stderr)
+        if progress and len(contexts) > self.batch and sys.stderr.isatty():
+            print("\r" + " " * 70 + "\r", end="", file=sys.stderr)
+        return np.stack(out)
+
+
+# ---- forecast one series ------------------------------------------------------------------
+def read_csv(path, column):
+    with open(path, newline="") as f:
+        rows = list(csv.DictReader(f))
+    column = column or list(rows[0])[-1]
+    if column not in rows[0]:
+        raise SystemExit(f"no column {column!r}; the file has {list(rows[0])}")
+    return np.array([float(r[column] or "nan") for r in rows], dtype=np.float32)
+
+
+def score_window(q, truth, history, season):
+    """MASE and weighted quantile loss for one window."""
+    step = np.abs(history[season:] - history[:-season])
+    scale = np.nanmean(step) if step.size else np.nan
+    mase = np.nanmean(np.abs(q[:, 4] - truth)) / scale if scale > 0 else np.nan
+    diff = truth[:, None] - q
+    loss = 2 * np.maximum(np.array(QUANTILES) * diff, (np.array(QUANTILES) - 1) * diff)
+    total = np.nansum(np.abs(truth))
+    wql = np.nansum(loss.mean(-1)) / total if total > 0 else np.nan
+    return mase, wql
+
+
+def forecast(args):
+    if args.csv:
+        if not args.horizon:
+            raise SystemExit("with --csv, give the number of steps: -H 24")
+        values, horizon = read_csv(args.csv, args.column), args.horizon
+        season, title = args.season, Path(args.csv).stem
+        # without --test, forecast past the end of the file
+        history = values[:-horizon] if args.test else values
+        truth = values[-horizon:] if args.test else None
+    else:
+        from gluonts.time_feature import get_seasonality
+
+        data = Dataset(args.dataset, args.term)
+        horizon = args.horizon or data.horizon
+        for i, entry in enumerate(data.series()):
+            if i == args.series:
+                break
+        else:
+            raise SystemExit(f"{args.dataset} has only {i + 1} series")
+        values = np.asarray(entry["target"], dtype=np.float32)
+        history, truth = values[:-horizon], values[-horizon:]
+        season = get_seasonality(data.freq)
+        title = f"{args.dataset} series {args.series}"
+    if len(history) < 3:
+        raise SystemExit("the series is too short for this horizon")
+
+    model = Model(args.gpu, args.batch)
+    results = {}
+    for name in args.models:
+        model.use(name)
+        results[name] = model.predict([history], horizon)[0]
+
+    print(f"{title}: {len(history)} past steps, horizon {horizon}, {model.device}")
+    if truth is not None:
+        print(f"\n{'model':<11}{'MASE':>9}{'WQL':>9}")
+        for name, q in results.items():
+            mase, wql = score_window(q, truth, history, season)
+            print(f"{name:<11}{mase:9.4f}{wql:9.4f}")
+
+    RESULTS.mkdir(exist_ok=True)
+    out = Path(args.out) if args.out else RESULTS / "forecast"
+    with open(out.with_suffix(".csv"), "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["model", "step", *[f"q{q}" for q in QUANTILES]])
+        for name, q in results.items():
+            writer.writerows([name, step + 1, *row] for step, row in enumerate(q.tolist()))
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    shown = history[-5 * horizon:]
+    future = np.arange(horizon)
+    plt.figure(figsize=(10, 4))
+    plt.plot(np.arange(-len(shown), 0), shown, color="gray")
+    if truth is not None:
+        plt.plot(future, truth, color="black", label="truth")
+    for name, q in results.items():
+        line, = plt.plot(future, q[:, 4], label=name)
+        if name == args.models[0]:
+            plt.fill_between(future, q[:, 0], q[:, 8], color=line.get_color(), alpha=0.15,
+                             label=f"{name} 10-90%")
+    plt.title(title)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(out.with_suffix(".png"), dpi=120)
+    print(f"\nplot:    {out.with_suffix('.png').resolve()}")
+    print(f"numbers: {out.with_suffix('.csv').resolve()}")
+
+
+# ---- evaluate on whole datasets -----------------------------------------------------------
+FIELDS = ["model", "dataset", "term", "device", "MASE", "WQL", "windows", "seconds"]
+
+
+def evaluate(args):
+    from gluonts.ev.metrics import MASE, MeanWeightedSumQuantileLoss
+    from gluonts.model import evaluate_forecasts
+    from gluonts.model.forecast import QuantileForecast
+    from gluonts.time_feature import get_seasonality
+
+    names = dataset_names()
+    if args.datasets == ["all"]:
+        jobs = [(d, t) for d in names if d not in NOT_IN_ALL
+                for t in TERMS if t == "short" or d in LONG_DATASETS]
+    else:
+        unknown = set(args.datasets) - set(names)
+        if unknown:
+            raise SystemExit(f"no dataset {sorted(unknown)}. See: python play.py list")
+        jobs = [(d, t) for d in args.datasets for t in args.term
+                if t == "short" or d in LONG_DATASETS]
+    if not jobs:
+        raise SystemExit("these datasets have only the short term")
+
+    RESULTS.mkdir(exist_ok=True)
+    table = Path(args.out) if args.out else RESULTS / "scores.csv"
+    done = {}
+    if table.exists():
+        with open(table, newline="") as f:
+            done = {(r["model"], r["dataset"], r["term"], r["device"]): r
+                    for r in csv.DictReader(f)}
+
+    device = "cuda" if args.gpu else "cpu"
+    model = None
+    metrics = [MASE(), MeanWeightedSumQuantileLoss(quantile_levels=QUANTILES)]
+    mase_key, wql_key = [m().name for m in metrics]
+    print(f"{len(jobs)} dataset configurations, {len(args.models)} models, {device}\n")
+    print(f"{'dataset':<34}{'term':<8}{'model':<11}{'MASE':>9}{'WQL':>9}{'windows':>9}{'sec':>7}")
+
+    for dataset, term in jobs:
+        data = test = None
+        for name in args.models:
+            key = (name, dataset, term, device)
+            row = done.get(key)
+            if row is None or args.redo:
+                if model is None:
+                    model = Model(args.gpu, args.batch)
+                if data is None:
+                    data = Dataset(dataset, term)
+                    test = data.test_data()
+                start = time.time()
+                model.use(name)
+                inputs = list(test.input)
+                quantiles = model.predict([e["target"] for e in inputs], data.horizon,
+                                          progress=f"{dataset}/{term} {name}")
+                forecasts = [
+                    QuantileForecast(q.T, forecast_keys=[str(x) for x in QUANTILES],
+                                     start_date=e["start"] + len(e["target"]),
+                                     item_id=str(e.get("item_id", i)))
+                    for i, (e, q) in enumerate(zip(inputs, quantiles))
+                ]
+                scores = evaluate_forecasts(
+                    forecasts=forecasts, test_data=test, metrics=metrics, axis=None,
+                    batch_size=1024, mask_invalid_label=True, allow_nan_forecast=False,
+                    seasonality=get_seasonality(data.freq))
+                row = dict(zip(FIELDS, [
+                    name, dataset, term, device, float(scores[mase_key].iloc[0]),
+                    float(scores[wql_key].iloc[0]), len(inputs), round(time.time() - start, 1)]))
+                new = not table.exists()
+                with open(table, "a", newline="") as f:
+                    writer = csv.DictWriter(f, FIELDS)
+                    if new:
+                        writer.writeheader()
+                    writer.writerow(row)
+                done[key] = row
+            print(f"{dataset:<34}{term:<8}{name:<11}{float(row['MASE']):9.4f}"
+                  f"{float(row['WQL']):9.4f}{row['windows']:>9}{float(row['seconds']):7.0f}",
+                  flush=True)
+
+    if "original" in args.models and len(args.models) > 1:
+        print(f"\nchange from original over {len(jobs)} configurations (+ is worse)")
+        print(f"{'model':<11}{'mean MASE':>11}{'mean WQL':>11}{'within 1% on both':>20}")
+        for name in args.models:
+            if name == "original":
+                continue
+            change = np.array([
+                [float(done[(name, d, t, device)][m]) / float(done[("original", d, t, device)][m])
+                 - 1 for m in ("MASE", "WQL")] for d, t in jobs])
+            good = int((change <= 0.01).all(axis=1).sum())
+            print(f"{name:<11}{change[:, 0].mean():>+11.2%}{change[:, 1].mean():>+11.2%}"
+                  f"{f'{good}/{len(jobs)}':>20}")
+    print(f"\nsaved to {table.resolve()}")
+
+
+def show_list(_):
+    print("models:")
+    for name, what in MODELS.items():
+        print(f"  {name:<11}{what}")
+    if not dataset_names():
+        print("\nno datasets in data/ yet: see README.md")
+        return
+    print("\ndatasets (* = also has medium and long terms):")
+    for name in dataset_names():
+        print(f"  {name}{' *' if name in LONG_DATASETS else ''}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawTextHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("list", help="show models and datasets").set_defaults(run=show_list)
+
+    shared = argparse.ArgumentParser(add_help=False)
+    shared.add_argument("-m", "--models", nargs="+", choices=MODELS, default=["original"])
+    shared.add_argument("--gpu", action="store_true", help="use the GPU (default: CPU)")
+    shared.add_argument("--batch", type=int, default=128, help="lower this if memory runs out")
+    shared.add_argument("-o", "--out", help="output file")
+
+    one = commands.add_parser("forecast", parents=[shared], help="forecast one series")
+    source = one.add_mutually_exclusive_group(required=True)
+    source.add_argument("-d", "--dataset")
+    source.add_argument("--csv", help="your own file with a header row")
+    one.add_argument("--series", type=int, default=0, help="which series of the dataset")
+    one.add_argument("--term", choices=TERMS, default="short")
+    one.add_argument("-H", "--horizon", type=int, help="steps to forecast")
+    one.add_argument("--column", help="CSV column (default: last)")
+    one.add_argument("--test", action="store_true",
+                     help="CSV: hold out the last H steps and score them")
+    one.add_argument("--season", type=int, default=1, help="CSV: season length for MASE")
+    one.set_defaults(run=forecast)
+
+    many = commands.add_parser("eval", parents=[shared], help="score on whole datasets")
+    many.add_argument("-d", "--datasets", nargs="+", required=True, help="names, or: all")
+    many.add_argument("--term", nargs="+", choices=TERMS, default=["short"])
+    many.add_argument("--redo", action="store_true", help="ignore saved scores")
+    many.set_defaults(run=evaluate)
+
+    args = parser.parse_args()
+    if getattr(args, "models", None):
+        args.models = list(dict.fromkeys(args.models))
+    args.run(args)
+
+
+if __name__ == "__main__":
+    main()

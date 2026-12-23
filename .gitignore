@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+venv/
+# downloaded data (may be a link)
+data
+weights/
+results/
