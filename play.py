@@ -4,6 +4,7 @@ This file stands alone. It needs only the GIFT-Eval data in data/ and the
 packages in requirements.txt. The dataset splits and scores follow GIFT-Eval.
 
     python play.py list
+    python play.py info -d ett1/H
     python play.py forecast -m original int8 -d m4_weekly --series 3
     python play.py forecast -m int4 --csv my.csv --column sales -H 24
     python play.py eval -m original int8 int4 -d m4_weekly covid_deaths
@@ -399,6 +400,24 @@ def evaluate(args):
     print(f"\nsaved to {table.resolve()}")
 
 
+def show_info(args):
+    names = args.datasets or dataset_names()
+    for i, name in enumerate(names):
+        data = Dataset(name)
+        rows = list(data.raw["target"])
+        lengths = [len(v) for r in rows for v in (r if data.dims > 1 else [r])]
+        print(f"{name}: frequency {data.freq}, {len(lengths)} series"
+              + (f" ({len(rows)} x {data.dims} variables)" if data.dims > 1 else "")
+              + f", length {min(lengths)} to {max(lengths)}")
+        print(f"  {'term':<8}{'horizon':>8}{'windows':>9}{'forecasts':>11}")
+        for term in TERMS:
+            if term != "short" and name not in LONG_DATASETS:
+                continue
+            data = Dataset(name, term)
+            print(f"  {term:<8}{data.horizon:>8}{data.windows:>9}"
+                  f"{data.windows * len(lengths):>11}")
+
+
 def show_list(_):
     print(f"models (from {CONFIG_FILE}):")
     for name, spec in MODELS.items():
@@ -419,6 +438,10 @@ def main():
                                      formatter_class=argparse.RawTextHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("list", help="show models and datasets").set_defaults(run=show_list)
+
+    info = commands.add_parser("info", help="series, lengths and horizons of datasets")
+    info.add_argument("-d", "--datasets", nargs="+", help="default: all")
+    info.set_defaults(run=show_info)
 
     shared = argparse.ArgumentParser(add_help=False)
     shared.add_argument("-m", "--models", nargs="+", choices=MODELS, default=["original"])

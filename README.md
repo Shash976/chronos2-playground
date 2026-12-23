@@ -49,6 +49,7 @@ hf download Salesforce/GiftEval --repo-type=dataset --local-dir data
 To get only some datasets, add for example `--include "m4_weekly/*" "covid_deaths/*"`.
 
 ```bash
+python play.py info -d ett1/H                                        # series, horizons, windows
 python play.py forecast -m original int4 -d m4_weekly --series 3     # one series
 python play.py eval -m original int8 -d m4_weekly covid_deaths       # whole datasets
 python play.py eval -m original int8 -d ett1/H --term short medium long
