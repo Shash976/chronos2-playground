@@ -12,6 +12,7 @@ packages in requirements.txt. The dataset splits and scores follow GIFT-Eval.
 """
 import argparse
 import csv
+import importlib.util
 import json
 import math
 import os
@@ -39,13 +40,21 @@ def resolve(path):
     return HERE / Path(path).expanduser()
 
 
+# Started with a Python that lacks the packages? Switch to the one named in models.json.
+if __name__ == "__main__" and importlib.util.find_spec("datasets") is None:
+    python = resolve(CONFIG.get("python", sys.executable))
+    if python.exists() and str(python) != sys.executable:
+        os.execv(python, [str(python), __file__, *sys.argv[1:]])
+
+
 DATA = resolve(CONFIG["data"])
 if not DATA.is_dir():
     DATA = HERE / "data"
 QUANTILES = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
 
 # ---- GIFT-Eval rules ----------------------------------------------------------------------
-HORIZON = {"M": 12, "W": 8, "D": 30, "H": 48, "T": 48, "S": 60}
+HORIZON = {"M": 12, "W": 8, "D": 30, "H": 48, "T": 48, "S": 60,
+           "A": 6, "Q": 8}  # A and Q are not in GIFT-Eval; for --data folders
 HORIZON_M4 = {"A": 6, "Q": 8, "M": 18, "W": 13, "D": 14, "H": 48}
 NEW_ALIAS = {"YE": "A", "QE": "Q", "ME": "M", "h": "H", "min": "T", "s": "S"}
 TERMS = {"short": 1, "medium": 10, "long": 15}
@@ -56,6 +65,9 @@ jena_weather/10T jena_weather/H bitbrains_fast_storage/5T bitbrains_rnd/5T bizit
 bizitobs_service bizitobs_l2c/5T bizitobs_l2c/H""".split()
 # on disk, but not among the benchmark's 97 configurations ("all" skips them)
 NOT_IN_ALL = {"exchange_rate/D", "jena_weather"}
+
+
+CUSTOM_DATA = False  # set by --data: medium and long are then allowed for every dataset
 
 
 def dataset_names():
@@ -113,6 +125,13 @@ class Dataset:
         # as in GIFT-Eval: from the shortest series (first variable if there are several)
         shortest = min(len(r["target"][0] if self.dims > 1 else r["target"]) for r in self.raw)
         return min(max(1, math.ceil(0.1 * shortest / self.horizon)), 20)
+
+    @cached_property
+    def fits(self):
+        """Is every series longer than the test windows, so that some history is left?"""
+        rows = self.raw["target"]
+        shortest = min(len(v) for r in rows for v in (r if self.dims > 1 else [r]))
+        return shortest > self.horizon * self.windows
 
     def test_data(self):
         from gluonts.dataset.split import split
@@ -183,6 +202,13 @@ class Model:
         spec = MODELS[name]
         if "round_bits" in spec:
             return {k: round_weights(w, spec["round_bits"]) for k, w in self.original.items()}
+        if "packed" in spec:
+            import pack
+
+            path = resolve(spec["packed"])
+            if not path.exists():
+                raise SystemExit(f"{name}: no file {path}. Make it: python pack.py gptq {name}")
+            return pack.read(str(path))[0]
         folder = resolve(spec["path"])
         if not (folder / "manifest.json").exists():
             raise SystemExit(f"{name}: no weights in {folder}. Check {CONFIG_FILE.name}")
@@ -320,18 +346,21 @@ def evaluate(args):
     names = dataset_names()
     if args.datasets == ["all"]:
         jobs = [(d, t) for d in names if d not in NOT_IN_ALL
-                for t in TERMS if t == "short" or d in LONG_DATASETS]
+                for t in TERMS if t == "short" or (d in LONG_DATASETS and not CUSTOM_DATA)]
     else:
         unknown = set(args.datasets) - set(names)
         if unknown:
             raise SystemExit(f"no dataset {sorted(unknown)}. See: python play.py list")
         jobs = [(d, t) for d in args.datasets for t in args.term
-                if t == "short" or d in LONG_DATASETS]
+                if t == "short" or d in LONG_DATASETS or CUSTOM_DATA]
+    if CUSTOM_DATA:
+        jobs = [(d, t) for d, t in jobs if t == "short" or Dataset(d, t).fits]
     if not jobs:
-        raise SystemExit("these datasets have only the short term")
+        raise SystemExit("no dataset has these terms (short series, or short term only)")
 
     RESULTS.mkdir(exist_ok=True)
-    table = Path(args.out) if args.out else RESULTS / "scores.csv"
+    name = f"scores_{DATA.name}.csv" if CUSTOM_DATA else "scores.csv"
+    table = Path(args.out) if args.out else RESULTS / name
     done = {}
     if table.exists():
         with open(table, newline="") as f:
@@ -374,7 +403,7 @@ def evaluate(args):
                 row = dict(zip(FIELDS, [
                     name, dataset, term, device, float(scores[mase_key].iloc[0]),
                     float(scores[wql_key].iloc[0]), len(inputs), round(time.time() - start, 1)]))
-                new = not table.exists()
+                new = not table.exists() or table.stat().st_size == 0
                 with open(table, "a", newline="") as f:
                     writer = csv.DictWriter(f, FIELDS)
                     if new:
@@ -401,19 +430,27 @@ def evaluate(args):
 
 
 def show_info(args):
-    names = args.datasets or dataset_names()
-    for i, name in enumerate(names):
+    names = args.datasets
+    if not names or names == ["all"]:
+        names = dataset_names()
+    notes = DATA / "SIMILAR.json"  # optional: a note for each dataset of a --data folder
+    notes = json.loads(notes.read_text()) if notes.exists() else {}
+    for name in names:
         data = Dataset(name)
         rows = list(data.raw["target"])
         lengths = [len(v) for r in rows for v in (r if data.dims > 1 else [r])]
         print(f"{name}: frequency {data.freq}, {len(lengths)} series"
               + (f" ({len(rows)} x {data.dims} variables)" if data.dims > 1 else "")
               + f", length {min(lengths)} to {max(lengths)}")
+        if name in notes:
+            print(f"  {notes[name]['note']}")
         print(f"  {'term':<8}{'horizon':>8}{'windows':>9}{'forecasts':>11}")
         for term in TERMS:
-            if term != "short" and name not in LONG_DATASETS:
+            if term != "short" and name not in LONG_DATASETS and not CUSTOM_DATA:
                 continue
             data = Dataset(name, term)
+            if CUSTOM_DATA and not data.fits:
+                continue
             print(f"  {term:<8}{data.horizon:>8}{data.windows:>9}"
                   f"{data.windows * len(lengths):>11}")
 
@@ -421,25 +458,43 @@ def show_info(args):
 def show_list(_):
     print(f"models (from {CONFIG_FILE}):")
     for name, spec in MODELS.items():
-        print(f"  {name:<11}{spec.get('about', '')}")
+        print(f"  {name:<13}{spec.get('about', '')}")
         if "path" in spec:
             missing = "" if resolve(spec["path"]).is_dir() else "   (not on this computer)"
-            print(f"  {'':<11}{spec['path']}{missing}")
+            print(f"  {'':<13}{spec['path']}{missing}")
+        if "packed" in spec:
+            file = resolve(spec["packed"])
+            size = f"   ({file.stat().st_size / 1e6:.1f} MB)" if file.exists() else "   (not made yet)"
+            print(f"  {'':<13}{spec['packed']}{size}")
+    print(f"\ndataset folder shown below: {DATA}")
+    others = [n for n in CONFIG.get("folders", {}) if not CUSTOM_DATA or resolve(CONFIG["folders"][n]) != DATA]
+    if others:
+        print("other folders: " + ", ".join(f"list --data {n}" for n in others))
     if not dataset_names():
         print("\nno datasets in data/ yet: see README.md")
         return
-    print("\ndatasets (* = also has medium and long terms):")
+    print("\ndatasets (* = has medium term, + = has long term; all have short):")
     for name in dataset_names():
-        print(f"  {name}{' *' if name in LONG_DATASETS else ''}")
-
+        marks = ""
+        for term, mark in (("medium", "*"), ("long", "+")):
+            if CUSTOM_DATA:  # any dataset whose series are long enough
+                has = Dataset(name, term).fits
+            else:
+                has = name in LONG_DATASETS
+            marks += mark if has else " "
+        print(f"  {marks}  {name}")
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawTextHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("list", help="show models and datasets").set_defaults(run=show_list)
+    folder = argparse.ArgumentParser(add_help=False)
+    folder.add_argument("--data", help="another folder of datasets (default: GIFT-Eval): a path, "
+                                       "or a name under 'folders' in models.json")
+    commands.add_parser("list", parents=[folder],
+                        help="show models and datasets").set_defaults(run=show_list)
 
-    info = commands.add_parser("info", help="series, lengths and horizons of datasets")
+    info = commands.add_parser("info", parents=[folder], help="series, lengths and horizons of datasets")
     info.add_argument("-d", "--datasets", nargs="+", help="default: all")
     info.set_defaults(run=show_info)
 
@@ -449,7 +504,7 @@ def main():
     shared.add_argument("--batch", type=int, default=128, help="lower this if memory runs out")
     shared.add_argument("-o", "--out", help="output file")
 
-    one = commands.add_parser("forecast", parents=[shared], help="forecast one series")
+    one = commands.add_parser("forecast", parents=[shared, folder], help="forecast one series")
     source = one.add_mutually_exclusive_group(required=True)
     source.add_argument("-d", "--dataset")
     source.add_argument("--csv", help="your own file with a header row")
@@ -462,13 +517,19 @@ def main():
     one.add_argument("--season", type=int, default=1, help="CSV: season length for MASE")
     one.set_defaults(run=forecast)
 
-    many = commands.add_parser("eval", parents=[shared], help="score on whole datasets")
+    many = commands.add_parser("eval", parents=[shared, folder], help="score on whole datasets")
     many.add_argument("-d", "--datasets", nargs="+", required=True, help="names, or: all")
     many.add_argument("--term", nargs="+", choices=TERMS, default=["short"])
     many.add_argument("--redo", action="store_true", help="ignore saved scores")
     many.set_defaults(run=evaluate)
 
     args = parser.parse_args()
+    if args.data:
+        global DATA, CUSTOM_DATA
+        chosen = CONFIG.get("folders", {}).get(args.data, args.data)
+        DATA, CUSTOM_DATA = Path(chosen).expanduser().resolve(), True
+        if not DATA.is_dir():
+            raise SystemExit(f"no folder {DATA}")
     if getattr(args, "models", None):
         args.models = list(dict.fromkeys(args.models))
     args.run(args)
