@@ -1,5 +1,10 @@
 {
+  "python": "/home/x-sgoel6/ba/tsfm-quantization/tsfm-evaluation/venv/bin/python",
   "data": "/home/x-sgoel6/ba/tsfm-quantization/tsfm-evaluation/data/gift_eval/eval_data",
+  "folders": {
+    "unused": "/home/x-sgoel6/ba/gifteval_pretrain_unused",
+    "pretrain": "/home/x-sgoel6/ba/gifteval_pretrain"
+  },
   "models": {
     "original": {
       "about": "Chronos-2 as released (32-bit)",
@@ -15,8 +20,16 @@
       "round_bits": 4
     },
     "gptq": {
-      "about": "4-bit GPTQ, calibrated on GiftEvalPretrain",
+      "about": "4-bit GPTQ, unpacked (32-bit file), calibrated on GiftEvalPretrain",
       "path": "/home/x-sgoel6/ba/tsfm-quantization/playground/weights/gptq"
+    },
+    "gptq-packed": {
+      "about": "the same weights as gptq, packed as true 4-bit",
+      "packed": "/home/x-sgoel6/ba/tsfm-quantization/playground/weights/gptq-packed/model.safetensors"
+    },
+    "GPTQ-packed-56.edit": {
+      "about": "edited copy of gptq-packed: codes and scales retuned to follow original, still 4-bit",
+      "packed": "/home/x-sgoel6/ba/tsfm-quantization/playground/weights/GPTQ-packed-56.edit/model.safetensors"
     },
     "gptq-edit": {
       "about": "gptq with a small weight edit",
