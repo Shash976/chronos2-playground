@@ -60,9 +60,26 @@ Scores go to `results/scores.csv`. A run that stops can be started again: it ski
 that are already in that file. Use `--redo` to compute them again. MASE and WQL (weighted
 quantile loss): lower is better.
 
+## Other datasets
+
+`list`, `info`, `forecast` and `eval` take `--data FOLDER`, for a folder of datasets saved with
+Hugging Face `datasets` (columns `item_id`, `start`, `freq`, `target`). Scores then go to
+`results/scores_<folder>.csv`.
+
 ## Options
 
 - The default is the CPU. Add `--gpu` to use a GPU. If memory runs out, add `--batch 32`.
+## Packed 4-bit file
+
+```bash
+python pack.py gptq gptq-packed                        # writes the packed file
+python play.py eval -m gptq gptq-packed -d m4_weekly   # the same scores
+```
+
+`gptq` is stored as 32-bit numbers that take 4-bit values. `gptq-packed` stores the same weights
+as 4-bit codes and 32-bit scales, so the file is much smaller. The weights are unpacked to 32-bit
+when the model loads, so speed and memory do not change.
+
 ## Model and data locations
 
 All locations are in one file, `models.json`. The paths in it are those of the author's
