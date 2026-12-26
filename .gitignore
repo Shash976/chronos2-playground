@@ -5,3 +5,4 @@ venv/
 data
 weights/
 results/
+venvs/

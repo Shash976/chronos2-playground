@@ -1,38 +1,60 @@
-# Chronos-2 playground
+# Time-series model playground
 
-Run [Chronos-2](https://huggingface.co/amazon/chronos-2) and compressed versions of it: forecast
-one time series, or score the model on GIFT-Eval datasets.
+Run [Chronos-2](https://huggingface.co/amazon/chronos-2),
+[TimesFM 2.5](https://huggingface.co/google/timesfm-2.5-200m-pytorch),
+[TimesFM 3](https://huggingface.co/google/timesfm-3.0-pytorch) and compressed versions of them:
+forecast one time series, or score a model on GIFT-Eval datasets.
 
-| model | what it is |
+A model name is `<family>_<variant>`. The families are `chronos2`, `timesfm2.5` and `timesfm3`.
+
+| variant | what it is |
 |---|---|
-| `original` | Chronos-2 as released (32-bit) |
+| `original` | the model as released (32-bit) |
 | `int8` | weights rounded to 8 bits when the model loads |
 | `int4` | weights rounded to 4 bits when the model loads |
+
+`chronos2` also has 4-bit GPTQ variants. `python play.py list` shows all models.
 
 Only the weights of the linear layers are rounded. The computation stays in 32-bit, so this
 shows the effect of the rounding on accuracy. It does not make the model faster or use less
 memory.
 
+The licence of TimesFM 3 allows non-commercial use only. Do not share its weights or a model that
+you make from them.
+
 ## Start
 
-You need Python 3.10.
+You need Python 3.10. Each family needs its own environment.
 
 ```bash
 git clone https://github.com/Shash976/chronos2-playground
 cd chronos2-playground
-python3.10 -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
-python play.py list
+python3.10 -m venv venvs/chronos2
+venvs/chronos2/bin/pip install -r requirements.txt
+python3.10 -m venv venvs/timesfm2.5
+venvs/timesfm2.5/bin/pip install -r requirements-timesfm2.5.txt
+python3.10 -m venv venvs/timesfm3
+venvs/timesfm3/bin/pip install -r requirements-timesfm3.txt
 ```
 
-The model downloads from Hugging Face the first time you use it (about 480 MB).
+Write the Python of each environment in `models.json`, under `python`. Then run `play.py` with
+any of them: it changes to the Python of the model that you give.
+
+```bash
+venvs/chronos2/bin/python play.py list
+```
+
+A model downloads from Hugging Face the first time you use it (Chronos-2 about 480 MB,
+TimesFM 2.5 about 930 MB, TimesFM 3 about 1.3 GB).
+
+One command takes models of one family. To compare families, run `eval` once for each family. All
+scores go to the same file.
 
 ## Forecast your own series
 
 ```bash
-python play.py forecast -m original int8 --csv my.csv --column sales -H 24          # the future
-python play.py forecast -m original int8 --csv my.csv --column sales -H 24 --test   # hold out and score
+python play.py forecast -m chronos2_original chronos2_int8 --csv my.csv --column sales -H 24          # the future
+python play.py forecast -m chronos2_original chronos2_int8 --csv my.csv --column sales -H 24 --test   # hold out and score
 ```
 
 The CSV file needs a header row, with one time step in each row. The results go to
@@ -50,10 +72,10 @@ To get only some datasets, add for example `--include "m4_weekly/*" "covid_death
 
 ```bash
 python play.py info -d ett1/H                                        # series, horizons, windows
-python play.py forecast -m original int4 -d m4_weekly --series 3     # one series
-python play.py eval -m original int8 -d m4_weekly covid_deaths       # whole datasets
-python play.py eval -m original int8 -d ett1/H --term short medium long
-python play.py eval -m original int8 int4 -d all                     # 97 configurations, takes hours
+python play.py forecast -m chronos2_original chronos2_int4 -d m4_weekly --series 3     # one series
+python play.py eval -m chronos2_original chronos2_int8 -d m4_weekly covid_deaths       # whole datasets
+python play.py eval -m chronos2_original chronos2_int8 -d ett1/H --term short medium long
+python play.py eval -m chronos2_original chronos2_int8 chronos2_int4 -d all                     # 97 configurations, takes hours
 ```
 
 Scores go to `results/scores.csv`. A run that stops can be started again: it skips the scores
@@ -72,22 +94,23 @@ Hugging Face `datasets` (columns `item_id`, `start`, `freq`, `target`). Scores t
 ## Packed 4-bit file
 
 ```bash
-python pack.py gptq gptq-packed                        # writes the packed file
-python play.py eval -m gptq gptq-packed -d m4_weekly   # the same scores
+python pack.py chronos2_gptq chronos2_gptq-packed                        # writes the packed file
+python play.py eval -m chronos2_gptq chronos2_gptq-packed -d m4_weekly   # the same scores
 ```
 
-`gptq` is stored as 32-bit numbers that take 4-bit values. `gptq-packed` stores the same weights
+`chronos2_gptq` is stored as 32-bit numbers that take 4-bit values. `chronos2_gptq-packed` stores the same weights
 as 4-bit codes and 32-bit scales, so the file is much smaller. The weights are unpacked to 32-bit
 when the model loads, so speed and memory do not change.
 
 ## Model and data locations
 
 All locations are in one file, `models.json`. The paths in it are those of the author's
-computer. Change them to yours, or leave them: the original model then downloads from Hugging
-Face and the datasets are read from `data/`. The `gptq` weights are not in this repository.
+computer. Change them to yours, or leave them: an original model then downloads from Hugging
+Face and the datasets are read from `data/`. The `chronos2_gptq` weights are not in this repository.
 
 - `data`: the folder with the GIFT-Eval datasets.
-- `original`: a local folder with Chronos-2, and the Hugging Face name to use without it.
-- `int8`, `int4`: no files. `round_bits` gives the width.
-- Your own 4-bit weights: add an entry with a `path` to a folder that has a `manifest.json`
+- `python`: the Python of each family.
+- `<family>_original`: a local folder with the model, and the Hugging Face name to use without it.
+- `<family>_int8`, `<family>_int4`: no files. `round_bits` gives the width.
+- Your own 4-bit Chronos-2 weights: add an entry named `chronos2_...` with a `path` to a folder that has a `manifest.json`
   (its `files` entry lists the layer names) and one `<layer>__b4.npy` for each of those layers.
