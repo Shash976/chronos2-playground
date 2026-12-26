@@ -1,6 +1,6 @@
 """Write a 4-bit model as a truly packed file, and read it back.
 
-    python pack.py gptq gptq-packed        # model names in models.json
+    python pack.py chronos2_gptq chronos2_gptq-packed        # model names in models.json
 
 The file holds, for each quantized layer, two 4-bit codes per byte and one 32-bit scale per group
 of weights, and every other tensor of the model as released. Packing is lossless: each unpacked
@@ -84,7 +84,7 @@ def main():
         raise SystemExit(__doc__)
     source, target = sys.argv[1:]
     path = play.resolve(play.MODELS[target]["packed"])
-    model = play.Model(gpu=False, batch=1)
+    model = play.load_model("chronos2", gpu=False, batch=1)
     weights = model._weights(source)
     quantized = {f"{layer}.weight" for layer in weights}
     tensors = {k: v.detach().cpu().clone().contiguous()

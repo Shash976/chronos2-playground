@@ -1,21 +1,27 @@
-"""Run Chronos-2 and compressed versions of it: forecast a series, or evaluate on GIFT-Eval.
+"""Run Chronos-2, TimesFM 2.5, TimesFM 3 and compressed versions of them: forecast a series, or evaluate on GIFT-Eval.
 
 This file stands alone. It needs only the GIFT-Eval data in data/ and the
-packages in requirements.txt. The dataset splits and scores follow GIFT-Eval.
+packages in requirements.txt (Chronos-2) or requirements-timesfm*.txt. The dataset
+splits and scores follow GIFT-Eval.
+
+A model name is <family>_<variant>. Each family has its own Python in models.json, and
+play.py starts it. One command takes models of one family only.
 
     python play.py list
     python play.py info -d ett1/H
-    python play.py forecast -m original int8 -d m4_weekly --series 3
-    python play.py forecast -m int4 --csv my.csv --column sales -H 24
-    python play.py eval -m original int8 int4 -d m4_weekly covid_deaths
-    python play.py eval -m int8 -d all
+    python play.py forecast -m chronos2_original chronos2_int8 -d m4_weekly --series 3
+    python play.py forecast -m timesfm2.5_int4 --csv my.csv --column sales -H 24
+    python play.py eval -m timesfm3_original timesfm3_int8 -d m4_weekly covid_deaths
+    python play.py eval -m chronos2_int8 -d all
 """
 import argparse
 import csv
+import hashlib
 import importlib.util
 import json
 import math
 import os
+import shutil
 import sys
 import time
 from functools import cached_property
@@ -40,11 +46,20 @@ def resolve(path):
     return HERE / Path(path).expanduser()
 
 
-# Started with a Python that lacks the packages? Switch to the one named in models.json.
-if __name__ == "__main__" and importlib.util.find_spec("datasets") is None:
-    python = resolve(CONFIG.get("python", sys.executable))
-    if python.exists() and str(python) != sys.executable:
-        os.execv(python, [str(python), __file__, *sys.argv[1:]])
+def family_of(name):
+    """timesfm2.5_int8 -> timesfm2.5"""
+    return name.split("_", 1)[0]
+
+
+def switch_python(family):
+    """Run again with the Python that models.json names for this model family."""
+    path = CONFIG.get("python", {}).get(family)
+    if not path:
+        return
+    python = resolve(path)
+    # compare the environments, not the files: every venv links to the same interpreter
+    if python.exists() and python.parent.parent.resolve() != Path(sys.prefix).resolve():
+        os.execv(python, [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
 
 
 DATA = resolve(CONFIG["data"])
@@ -176,38 +191,51 @@ def round_weights(weight, bits):
     return (codes * scale.half().float()).reshape(rows, cols)
 
 
+def pick_device(gpu):
+    """cuda on an NVIDIA GPU, mps on a Mac, otherwise cpu."""
+    import torch
+
+    if not gpu:
+        return "cpu"
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    raise SystemExit("--gpu given, but PyTorch finds no GPU")
+
+
 class Model:
-    """One Chronos-2 pipeline whose weights are swapped between variants."""
+    """One forecaster whose linear-layer weights are swapped between variants.
 
-    def __init__(self, gpu, batch):
+    Each family subclass sets self.module (the torch module) and defines _batch().
+    """
+
+    def __init__(self, family, gpu, batch):
         import torch
-        from chronos import BaseChronosPipeline
 
-        if gpu and not torch.cuda.is_available():
-            raise SystemExit("--gpu given, but PyTorch finds no GPU")
-        self.torch, self.batch = torch, batch
-        self.device = "cuda" if gpu else "cpu"
-        original = MODELS["original"]
+        self.torch, self.batch, self.family = torch, batch, family
+        self.device = pick_device(gpu)
+        original = MODELS[f"{family}_original"]
         local = resolve(original["path"])
-        source = str(local) if local.is_dir() else original["hub_name"]
-        self.pipe = BaseChronosPipeline.from_pretrained(
-            source, device_map=self.device, dtype=torch.float32)
-        self.layers = {n: m for n, m in self.pipe.model.named_modules()
+        self._load(str(local) if local.is_dir() else original["hub_name"])
+        self.layers = {n: m for n, m in self.module.named_modules()
                        if isinstance(m, torch.nn.Linear)}
         self.original = {n: m.weight.detach().cpu().clone() for n, m in self.layers.items()}
 
     def _weights(self, name):
-        if name == "original":
+        if name == f"{self.family}_original":
             return self.original
         spec = MODELS[name]
         if "round_bits" in spec:
-            return {k: round_weights(w, spec["round_bits"]) for k, w in self.original.items()}
+            keep = tuple(spec.get("keep_32bit", []))  # layers whose names start with these
+            return {k: round_weights(w, spec["round_bits"]) for k, w in self.original.items()
+                    if not k.startswith(keep)}
         if "packed" in spec:
             import pack
 
             path = resolve(spec["packed"])
             if not path.exists():
-                raise SystemExit(f"{name}: no file {path}. Make it: python pack.py gptq {name}")
+                raise SystemExit(f"{name}: no file {path}. Make it: python pack.py chronos2_gptq {name}")
             return pack.read(str(path))[0]
         folder = resolve(spec["path"])
         if not (folder / "manifest.json").exists():
@@ -224,21 +252,109 @@ class Model:
             for layer, module in self.layers.items():
                 module.weight.copy_(weights.get(layer, self.original[layer]))
 
-    def predict(self, contexts, horizon, progress=""):
-        """contexts: list of 1-D arrays. Returns (series, horizon, quantile)."""
+    def predict(self, contexts, horizon, progress="", saved=None):
+        """contexts: list of 1-D arrays. Returns (series, horizon, quantile).
+
+        saved: a folder for finished pieces. A run that stops continues from them.
+        """
         out = []
-        for i in range(0, len(contexts), self.batch):
-            chunk = [self.torch.from_numpy(np.array(c, dtype=np.float32))
-                     for c in contexts[i:i + self.batch]]
-            quantiles, _ = self.pipe.predict_quantiles(
-                chunk, prediction_length=horizon, quantile_levels=QUANTILES,
-                batch_size=self.batch)
-            out.extend(q[0].float().cpu().numpy() for q in quantiles)
-            if progress and len(contexts) > self.batch and sys.stderr.isatty():
-                print(f"\r{progress} {len(out)}/{len(contexts)}", end="", file=sys.stderr)
+        piece = max(1, 256 // self.batch) * self.batch if saved else max(1, len(contexts))
+        for first in range(0, len(contexts), piece):
+            file = saved / f"{first:07d}.npy" if saved else None
+            if file and file.exists():
+                out.extend(np.load(file))
+                continue
+            part = []
+            for i in range(first, min(first + piece, len(contexts)), self.batch):
+                chunk = [np.array(c, dtype=np.float32) for c in contexts[i:i + self.batch]]
+                part.extend(self._batch(chunk, horizon))
+                if progress and len(contexts) > self.batch and sys.stderr.isatty():
+                    print(f"\r{progress} {len(out) + len(part)}/{len(contexts)}", end="",
+                          file=sys.stderr)
+            if file:
+                saved.mkdir(parents=True, exist_ok=True)
+                with open(file.with_suffix(".tmp"), "wb") as f:
+                    np.save(f, np.stack(part))
+                file.with_suffix(".tmp").replace(file)
+            out.extend(part)
         if progress and len(contexts) > self.batch and sys.stderr.isatty():
             print("\r" + " " * 70 + "\r", end="", file=sys.stderr)
         return np.stack(out)
+
+
+class Chronos2(Model):
+    def _load(self, source):
+        from chronos import BaseChronosPipeline
+
+        self.pipe = BaseChronosPipeline.from_pretrained(
+            source, device_map=self.device, dtype=self.torch.float32)
+        self.module = self.pipe.model
+
+    def _batch(self, contexts, horizon):
+        quantiles, _ = self.pipe.predict_quantiles(
+            [self.torch.from_numpy(c) for c in contexts], prediction_length=horizon,
+            quantile_levels=QUANTILES, batch_size=self.batch)
+        return [q[0].float().cpu().numpy() for q in quantiles]
+
+
+class TimesFM25(Model):
+    """TimesFM 2.5 with the settings of its GIFT-Eval run: flip invariance, non-negative
+    output for non-negative input, and ordered quantiles."""
+
+    def _load(self, source):
+        import timesfm
+
+        self.timesfm, self.compiled = timesfm, None
+        self.pipe = timesfm.TimesFM_2p5_200M_torch.from_pretrained(source, torch_compile=False)
+        self.module = self.pipe.model
+        if self.device == "mps":  # the package itself looks only for an NVIDIA GPU
+            self.module.device = self.torch.device("mps")
+            self.module.to("mps")
+
+    def predict(self, contexts, horizon, progress="", saved=None):
+        # One context length for all series of a call: the longest one, within the model's
+        # limit of 16384 steps for context and horizon. It takes patches of 32 and 128 steps.
+        max_horizon = math.ceil(horizon / 128) * 128
+        longest = min(max(len(c) for c in contexts), 16000)
+        max_context = min(math.ceil(longest / 32) * 32, (16384 - max_horizon) // 32 * 32)
+        want = (max(32, max_context), max_horizon)
+        # the model pads each batch to this size, so do not make it larger than the work
+        batch = min(self.batch, len(contexts))
+        if (want, batch) != self.compiled:
+            self.pipe.compile(self.timesfm.ForecastConfig(
+                max_context=want[0], max_horizon=want[1], normalize_inputs=True,
+                use_continuous_quantile_head=True, force_flip_invariance=True,
+                infer_is_positive=True, fix_quantile_crossing=True,
+                per_core_batch_size=batch))
+            self.compiled = (want, batch)
+        return super().predict(contexts, horizon, progress, saved)
+
+    def _batch(self, contexts, horizon):
+        _, quantiles = self.pipe.forecast(horizon=horizon, inputs=contexts)
+        return list(quantiles[:, :, 1:])  # column 0 is the mean
+
+
+class TimesFM3(Model):
+    """TimesFM 3 with Google's benchmark settings, one variable at a time."""
+
+    def _load(self, source):
+        from timesfm3 import TimesFM3Evaluator
+
+        self.pipe = TimesFM3Evaluator.from_pretrained(
+            source, device=self.device, per_core_batch_size=self.batch)
+        self.module = self.pipe.model.eval()
+
+    def _batch(self, contexts, horizon):
+        with self.torch.no_grad():
+            outputs = self.pipe.predict_batch(contexts, horizon=horizon, univariate=True)
+            return [np.asarray(o.quantiles, dtype=np.float32) for o in outputs]
+
+
+FAMILIES = {"chronos2": Chronos2, "timesfm2.5": TimesFM25, "timesfm3": TimesFM3}
+
+
+def load_model(family, gpu, batch):
+    return FAMILIES[family](family, gpu, batch)
 
 
 # ---- forecast one series ------------------------------------------------------------------
@@ -289,18 +405,19 @@ def forecast(args):
     if len(history) < 3:
         raise SystemExit("the series is too short for this horizon")
 
-    model = Model(args.gpu, args.batch)
+    model = load_model(args.family, args.gpu, args.batch)
     results = {}
     for name in args.models:
         model.use(name)
         results[name] = model.predict([history], horizon)[0]
 
+    width = max(map(len, args.models)) + 2
     print(f"{title}: {len(history)} past steps, horizon {horizon}, {model.device}")
     if truth is not None:
-        print(f"\n{'model':<11}{'MASE':>9}{'WQL':>9}")
+        print(f"\n{'model':<{width}}{'MASE':>9}{'WQL':>9}")
         for name, q in results.items():
             mase, wql = score_window(q, truth, history, season)
-            print(f"{name:<11}{mase:9.4f}{wql:9.4f}")
+            print(f"{name:<{width}}{mase:9.4f}{wql:9.4f}")
 
     RESULTS.mkdir(exist_ok=True)
     out = Path(args.out) if args.out else RESULTS / "forecast"
@@ -337,6 +454,16 @@ def forecast(args):
 FIELDS = ["model", "dataset", "term", "device", "MASE", "WQL", "windows", "seconds"]
 
 
+def saved_folder(name, dataset, term, device, batch):
+    """Where the finished pieces of one unfinished score are kept."""
+    spec = MODELS[name]
+    files = [resolve(spec[k]) for k in ("path", "packed") if k in spec]
+    version = json.dumps([spec, [f.stat().st_mtime for f in files if f.exists()]])
+    code = hashlib.sha1(version.encode()).hexdigest()[:8]
+    return (RESULTS / "unfinished"
+            / f"{name}.{dataset.replace('/', '-')}.{term}.{device}.b{batch}.{code}")
+
+
 def evaluate(args):
     from gluonts.ev.metrics import MASE, MeanWeightedSumQuantileLoss
     from gluonts.model import evaluate_forecasts
@@ -344,7 +471,13 @@ def evaluate(args):
     from gluonts.time_feature import get_seasonality
 
     names = dataset_names()
-    if args.datasets == ["all"]:
+    if args.configs:
+        with open(args.configs, newline="") as f:
+            jobs = [(r["dataset"], r["term"]) for r in csv.DictReader(f)]
+        unknown = {d for d, _ in jobs} - set(names)
+        if unknown:
+            raise SystemExit(f"no dataset {sorted(unknown)}. See: python play.py list")
+    elif args.datasets == ["all"]:
         jobs = [(d, t) for d in names if d not in NOT_IN_ALL
                 for t in TERMS if t == "short" or (d in LONG_DATASETS and not CUSTOM_DATA)]
     else:
@@ -367,12 +500,14 @@ def evaluate(args):
             done = {(r["model"], r["dataset"], r["term"], r["device"]): r
                     for r in csv.DictReader(f)}
 
-    device = "cuda" if args.gpu else "cpu"
+    device = pick_device(args.gpu)
+    width = max(map(len, args.models)) + 2
+    original = f"{args.family}_original"
     model = None
     metrics = [MASE(), MeanWeightedSumQuantileLoss(quantile_levels=QUANTILES)]
     mase_key, wql_key = [m().name for m in metrics]
     print(f"{len(jobs)} dataset configurations, {len(args.models)} models, {device}\n")
-    print(f"{'dataset':<34}{'term':<8}{'model':<11}{'MASE':>9}{'WQL':>9}{'windows':>9}{'sec':>7}")
+    print(f"{'dataset':<34}{'term':<8}{'model':<{width}}{'MASE':>9}{'WQL':>9}{'windows':>9}{'sec':>7}")
 
     for dataset, term in jobs:
         data = test = None
@@ -381,15 +516,18 @@ def evaluate(args):
             row = done.get(key)
             if row is None or args.redo:
                 if model is None:
-                    model = Model(args.gpu, args.batch)
+                    model = load_model(args.family, args.gpu, args.batch)
                 if data is None:
                     data = Dataset(dataset, term)
                     test = data.test_data()
                 start = time.time()
                 model.use(name)
                 inputs = list(test.input)
+                saved = saved_folder(name, dataset, term, device, args.batch)
+                if args.redo and saved.exists():
+                    shutil.rmtree(saved)
                 quantiles = model.predict([e["target"] for e in inputs], data.horizon,
-                                          progress=f"{dataset}/{term} {name}")
+                                          progress=f"{dataset}/{term} {name}", saved=saved)
                 forecasts = [
                     QuantileForecast(q.T, forecast_keys=[str(x) for x in QUANTILES],
                                      start_date=e["start"] + len(e["target"]),
@@ -409,22 +547,23 @@ def evaluate(args):
                     if new:
                         writer.writeheader()
                     writer.writerow(row)
+                shutil.rmtree(saved, ignore_errors=True)
                 done[key] = row
-            print(f"{dataset:<34}{term:<8}{name:<11}{float(row['MASE']):9.4f}"
+            print(f"{dataset:<34}{term:<8}{name:<{width}}{float(row['MASE']):9.4f}"
                   f"{float(row['WQL']):9.4f}{row['windows']:>9}{float(row['seconds']):7.0f}",
                   flush=True)
 
-    if "original" in args.models and len(args.models) > 1:
-        print(f"\nchange from original over {len(jobs)} configurations (+ is worse)")
-        print(f"{'model':<11}{'mean MASE':>11}{'mean WQL':>11}{'within 1% on both':>20}")
+    if original in args.models and len(args.models) > 1:
+        print(f"\nchange from {original} over {len(jobs)} configurations (+ is worse)")
+        print(f"{'model':<{width}}{'mean MASE':>11}{'mean WQL':>11}{'within 1% on both':>20}")
         for name in args.models:
-            if name == "original":
+            if name == original:
                 continue
             change = np.array([
-                [float(done[(name, d, t, device)][m]) / float(done[("original", d, t, device)][m])
+                [float(done[(name, d, t, device)][m]) / float(done[(original, d, t, device)][m])
                  - 1 for m in ("MASE", "WQL")] for d, t in jobs])
             good = int((change <= 0.01).all(axis=1).sum())
-            print(f"{name:<11}{change[:, 0].mean():>+11.2%}{change[:, 1].mean():>+11.2%}"
+            print(f"{name:<{width}}{change[:, 0].mean():>+11.2%}{change[:, 1].mean():>+11.2%}"
                   f"{f'{good}/{len(jobs)}':>20}")
     print(f"\nsaved to {table.resolve()}")
 
@@ -458,14 +597,14 @@ def show_info(args):
 def show_list(_):
     print(f"models (from {CONFIG_FILE}):")
     for name, spec in MODELS.items():
-        print(f"  {name:<13}{spec.get('about', '')}")
+        print(f"  {name:<30}{spec.get('about', '')}")
         if "path" in spec:
             missing = "" if resolve(spec["path"]).is_dir() else "   (not on this computer)"
-            print(f"  {'':<13}{spec['path']}{missing}")
+            print(f"  {'':<30}{spec['path']}{missing}")
         if "packed" in spec:
             file = resolve(spec["packed"])
             size = f"   ({file.stat().st_size / 1e6:.1f} MB)" if file.exists() else "   (not made yet)"
-            print(f"  {'':<13}{spec['packed']}{size}")
+            print(f"  {'':<30}{spec['packed']}{size}")
     print(f"\ndataset folder shown below: {DATA}")
     others = [n for n in CONFIG.get("folders", {}) if not CUSTOM_DATA or resolve(CONFIG["folders"][n]) != DATA]
     if others:
@@ -499,7 +638,8 @@ def main():
     info.set_defaults(run=show_info)
 
     shared = argparse.ArgumentParser(add_help=False)
-    shared.add_argument("-m", "--models", nargs="+", choices=MODELS, default=["original"])
+    shared.add_argument("-m", "--models", nargs="+", choices=MODELS, default=["chronos2_original"],
+                        metavar="MODEL", help="see: python play.py list")
     shared.add_argument("--gpu", action="store_true", help="use the GPU (default: CPU)")
     shared.add_argument("--batch", type=int, default=128, help="lower this if memory runs out")
     shared.add_argument("-o", "--out", help="output file")
@@ -518,20 +658,32 @@ def main():
     one.set_defaults(run=forecast)
 
     many = commands.add_parser("eval", parents=[shared, folder], help="score on whole datasets")
-    many.add_argument("-d", "--datasets", nargs="+", required=True, help="names, or: all")
+    which = many.add_mutually_exclusive_group(required=True)
+    which.add_argument("-d", "--datasets", nargs="+", help="names, or: all")
+    which.add_argument("--configs", help="CSV file with the columns dataset and term, done in that order")
     many.add_argument("--term", nargs="+", choices=TERMS, default=["short"])
     many.add_argument("--redo", action="store_true", help="ignore saved scores")
     many.set_defaults(run=evaluate)
 
     args = parser.parse_args()
+    if getattr(args, "models", None):
+        args.models = list(dict.fromkeys(args.models))
+        families = sorted({family_of(m) for m in args.models})
+        if len(families) > 1:
+            raise SystemExit(f"one command takes one model family, not {', '.join(families)}: "
+                             "run it once for each (eval adds to the same scores file)")
+        args.family = families[0]
+        if not args.gpu:  # TimesFM 2.5 takes a GPU by itself if it can see one
+            os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        switch_python(args.family)
+    elif importlib.util.find_spec("datasets") is None:
+        switch_python("chronos2")
     if args.data:
         global DATA, CUSTOM_DATA
         chosen = CONFIG.get("folders", {}).get(args.data, args.data)
         DATA, CUSTOM_DATA = Path(chosen).expanduser().resolve(), True
         if not DATA.is_dir():
             raise SystemExit(f"no folder {DATA}")
-    if getattr(args, "models", None):
-        args.models = list(dict.fromkeys(args.models))
     args.run(args)
 
 

@@ -1,39 +1,74 @@
 {
-  "python": "/home/x-sgoel6/ba/tsfm-quantization/tsfm-evaluation/venv/bin/python",
+  "python": {
+    "chronos2": "/home/x-sgoel6/ba/tsfm-quantization/tsfm-evaluation/venv/bin/python",
+    "timesfm2.5": "/home/x-sgoel6/ba/tsfm-quantization/playground/venvs/timesfm2.5/bin/python",
+    "timesfm3": "/home/x-sgoel6/ba/tsfm-quantization/playground/venvs/timesfm3/bin/python"
+  },
   "data": "/home/x-sgoel6/ba/tsfm-quantization/tsfm-evaluation/data/gift_eval/eval_data",
   "folders": {
     "unused": "/home/x-sgoel6/ba/gifteval_pretrain_unused",
     "pretrain": "/home/x-sgoel6/ba/gifteval_pretrain"
   },
   "models": {
-    "original": {
+    "chronos2_original": {
       "about": "Chronos-2 as released (32-bit)",
-      "path": "/home/shashg/.cache/huggingface/hub/models--amazon--chronos-2/snapshots/915ec4364a8c2ad819c5cbfaf17fb092943969b0",
+      "path": "/home/x-sgoel6/ba/tsfm-quantization/playground/weights/chronos2/original",
       "hub_name": "amazon/chronos-2"
     },
-    "int8": {
-      "about": "8-bit, rounded from original when it loads",
+    "chronos2_int8": {
+      "about": "8-bit, rounded from chronos2_original when it loads",
       "round_bits": 8
     },
-    "int4": {
-      "about": "4-bit, rounded from original when it loads",
+    "chronos2_int4": {
+      "about": "4-bit, rounded from chronos2_original when it loads",
       "round_bits": 4
     },
-    "gptq": {
+    "chronos2_gptq": {
       "about": "4-bit GPTQ, unpacked (32-bit file), calibrated on GiftEvalPretrain",
-      "path": "/home/x-sgoel6/ba/tsfm-quantization/playground/weights/gptq"
+      "path": "/home/x-sgoel6/ba/tsfm-quantization/playground/weights/chronos2/gptq"
     },
-    "gptq-packed": {
-      "about": "the same weights as gptq, packed as true 4-bit",
-      "packed": "/home/x-sgoel6/ba/tsfm-quantization/playground/weights/gptq-packed/model.safetensors"
+    "chronos2_gptq-packed": {
+      "about": "the same weights as chronos2_gptq, packed as true 4-bit",
+      "packed": "/home/x-sgoel6/ba/tsfm-quantization/playground/weights/chronos2/gptq-packed/model.safetensors"
     },
-    "GPTQ-packed-56.edit": {
-      "about": "edited copy of gptq-packed: codes and scales retuned to follow original, still 4-bit",
-      "packed": "/home/x-sgoel6/ba/tsfm-quantization/playground/weights/GPTQ-packed-56.edit/model.safetensors"
+    "chronos2_GPTQ-packed-56.edit": {
+      "about": "edited copy of chronos2_gptq-packed: codes and scales retuned to follow chronos2_original, still 4-bit",
+      "packed": "/home/x-sgoel6/ba/tsfm-quantization/playground/weights/chronos2/GPTQ-packed-56.edit/model.safetensors"
     },
-    "gptq-edit": {
-      "about": "gptq with a small weight edit",
-      "path": "/home/x-sgoel6/ba/tsfm-quantization/playground/weights/gptq-edit"
+    "chronos2_gptq-edit": {
+      "about": "chronos2_gptq with a small weight edit",
+      "path": "/home/x-sgoel6/ba/tsfm-quantization/playground/weights/chronos2/gptq-edit"
+    },
+    "timesfm2.5_original": {
+      "about": "TimesFM 2.5 as released (32-bit)",
+      "path": "/home/x-sgoel6/ba/tsfm-quantization/playground/weights/timesfm2.5/original",
+      "hub_name": "google/timesfm-2.5-200m-pytorch"
+    },
+    "timesfm2.5_int8": {
+      "about": "8-bit, rounded from timesfm2.5_original when it loads",
+      "round_bits": 8
+    },
+    "timesfm2.5_int4": {
+      "about": "4-bit, rounded from timesfm2.5_original when it loads",
+      "round_bits": 4
+    },
+    "timesfm3_original": {
+      "about": "TimesFM 3 as released (32-bit) (non-commercial licence: do not share the weights)",
+      "path": "/home/x-sgoel6/ba/tsfm-quantization/playground/weights/timesfm3/original",
+      "hub_name": "google/timesfm-3.0-pytorch"
+    },
+    "timesfm3_int8": {
+      "about": "8-bit, rounded from timesfm3_original when it loads",
+      "round_bits": 8
+    },
+    "timesfm3_int8-io32": {
+      "about": "8-bit, but the input block and the output head stay 32-bit",
+      "round_bits": 8,
+      "keep_32bit": ["pre_transformer_resblock.", "output_head"]
+    },
+    "timesfm3_int4": {
+      "about": "4-bit, rounded from timesfm3_original when it loads",
+      "round_bits": 4
     }
   }
 }
