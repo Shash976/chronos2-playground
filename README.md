@@ -82,6 +82,9 @@ Scores go to `results/scores.csv`. A run that stops can be started again: it ski
 that are already in that file. Use `--redo` to compute them again. MASE and WQL (weighted
 quantile loss): lower is better.
 
+The scores of Chronos-2 and its compressed versions on all 97 configurations are in
+[`results/gifteval97/`](results/gifteval97/README.md).
+
 ## Other datasets
 
 `list`, `info`, `forecast` and `eval` take `--data FOLDER`, for a folder of datasets saved with

@@ -4,5 +4,6 @@ venv/
 # downloaded data (may be a link)
 data
 weights/
-results/
+results/*
+!results/gifteval97/
 venvs/
