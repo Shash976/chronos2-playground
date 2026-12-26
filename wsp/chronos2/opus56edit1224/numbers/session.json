@@ -1,0 +1,10 @@
+{
+ "note": "Numbers recorded in the session on 2026-12-24. The intermediate models they describe were deleted with the scratch folder.",
+ "stages": [
+  {"name": "plain 4-bit", "id": "int4", "new": 0.1784, "seen": 0.1992, "grp": 0.1444, "tuning": 0.2186},
+  {"name": "gptq-packed", "id": "gptq", "new": 0.0680, "seen": 0.0637, "grp": 0.0626, "tuning": 0.0657},
+  {"name": "after step 1, codes", "id": "codes", "new": 0.0425, "seen": 0.0468, "grp": 0.0436, "tuning": 0.0499},
+  {"name": "after step 2, scales", "id": "edit", "new": 0.0331, "seen": 0.0372, "grp": 0.0379, "tuning": 0.0404}],
+ "step2": [[0, 0.0499], [400, 0.0464], [800, 0.0416], [1200, 0.0418], [1600, 0.0404], [2000, 0.0404]],
+ "step2_first_run": [[0, 0.0502], [400, 0.0494], [800, 0.0487], [1200, 0.0499], [1600, 0.0481], [2000, 0.0455]]
+}
